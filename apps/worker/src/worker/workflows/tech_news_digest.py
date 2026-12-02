@@ -62,8 +62,14 @@ class DigestEntry(pydantic.BaseModel):
     source: str
 
 
+class DigestCandidate(pydantic.BaseModel):
+    item_number: int
+    title: str
+    summary: str
+
+
 class SelectedDigest(pydantic.BaseModel):
-    entries: list[DigestEntry]
+    entries: list[DigestCandidate]
 
 
 class TechNewsDigestInput(pydantic.BaseModel):
@@ -142,34 +148,54 @@ async def fetch_blog_headlines() -> list[NewsItem]:
     return headlines
 
 
-def _format_items(items: list[NewsItem]) -> str:
-    lines = [f"- [{item.source}] {item.title} ({item.detail})" for item in items]
-    return "\n".join(lines)
+def _format_items(items: list[NewsItem], start_number: int) -> list[str]:
+    return [
+        f"{start_number + index}. [{item.source}] {item.title} ({item.detail})\n   URL: {item.url}"
+        for index, item in enumerate(items)
+    ]
 
 
 @workflows.activity(start_to_close_timeout=timedelta(seconds=90))
-async def select_and_summarize(hn_items: list[NewsItem], blog_items: list[NewsItem]) -> SelectedDigest:
-    prompt = f"""Voici deux listes d'actualités récentes.
+async def select_and_summarize(hn_items: list[NewsItem], blog_items: list[NewsItem]) -> list[DigestEntry]:
+    hn_lines = _format_items(hn_items, 1)
+    blog_lines = _format_items(blog_items, 1 + len(hn_items))
+    prompt = f"""Voici deux listes d'actualités récentes, numérotées.
 
 Actualités HackerNews (page d'accueil) :
-{_format_items(hn_items)}
+{chr(10).join(hn_lines)}
 
 Derniers articles du blog pasqualepillitteri.it (titres dérivés des URL) :
-{_format_items(blog_items)}
+{chr(10).join(blog_lines)}
 
 Consignes :
 - Ne garde QUE les actualités du secteur tech (IA, logiciels, matériel, cybersécurité, internet, big tech, etc.).
 - Écarte tout ce qui n'est pas de l'actualité tech : blogs personnels, récits de vie, médecine, échecs, sport, contenu commercial ou promotionnel.
 - Le blog est un blog personnel : n'en retiens que les articles qui sont de véritables actualités tech ; s'il n'y en a pas, n'en retiens aucun.
 - Sélectionne au maximum {MAX_DIGEST_ENTRIES} actualités au total, les plus importantes d'abord, en privilégiant la diversité des sujets.
-- Pour chaque actualité : un titre en français (tu peux traduire), un résumé en français de 2 à 3 phrases factuelles, l'URL d'origine inchangée, et la source exactement telle que fournie.
+- Pour chaque actualité retenue : donne son numéro (item_number) EXACTEMENT tel qu'affiché dans la liste, un titre en français (tu peux traduire), et un résumé en français de 2 à 3 phrases factuelles.
+- N'invente jamais d'URL : l'URL sera reprise automatiquement à partir du numéro.
 """
     request = ChatCompletionRequest(
         model=SUMMARY_MODEL,
         messages=[UserMessage(content=prompt)],
         temperature=0.3,
     )
-    return await chat_parse_to_model(SelectedDigest, request)
+    selected = await chat_parse_to_model(SelectedDigest, request)
+    all_items = hn_items + blog_items
+    entries: list[DigestEntry] = []
+    for candidate in selected.entries[:MAX_DIGEST_ENTRIES]:
+        if not 1 <= candidate.item_number <= len(all_items):
+            continue
+        item = all_items[candidate.item_number - 1]
+        entries.append(
+            DigestEntry(
+                title=candidate.title,
+                summary=candidate.summary,
+                url=item.url,
+                source=item.source,
+            )
+        )
+    return entries
 
 
 @workflows.activity(start_to_close_timeout=timedelta(seconds=90))
@@ -291,15 +317,15 @@ class TechNewsDigest:
     async def run(self, data: TechNewsDigestInput) -> TechNewsDigestOutput:
         hn_items = await fetch_hn_stories()
         blog_items = await fetch_blog_headlines()
-        digest = await select_and_summarize(hn_items=hn_items, blog_items=blog_items)
-        if not digest.entries:
+        entries = await select_and_summarize(hn_items=hn_items, blog_items=blog_items)
+        if not entries:
             return TechNewsDigestOutput(recipient_email=data.recipient_email, dry_run=data.dry_run)
 
-        script = await write_podcast_script(digest.entries)
+        script = await write_podcast_script(entries)
         now = workflows.workflow.now()
         date_str = now.strftime("%d/%m/%Y")
         subject = f"Brief tech du {date_str} — HackerNews & blog"
-        html_body, text_body = _build_email_bodies(digest.entries, date_str)
+        html_body, text_body = _build_email_bodies(entries, date_str)
         sent = await synthesize_and_send(
             script=script,
             subject=subject,
@@ -311,7 +337,7 @@ class TechNewsDigest:
         return TechNewsDigestOutput(
             recipient_email=data.recipient_email,
             dry_run=data.dry_run,
-            entries=digest.entries,
+            entries=entries,
             podcast_script=sent.podcast_script,
             audio_size_bytes=sent.audio_size_bytes,
             email_sent=sent.email_sent,
