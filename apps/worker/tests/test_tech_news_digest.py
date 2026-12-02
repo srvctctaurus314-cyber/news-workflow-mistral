@@ -1,7 +1,9 @@
 """Tech news digest workflow tests: external effects are mocked, not the engine."""
 
+import asyncio
 import base64
 import json
+from datetime import timedelta
 from typing import Any
 
 import pytest
@@ -107,11 +109,10 @@ def mocked_externals(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
     async def fake_parse(_model: Any, _request: Any) -> Any:
         return digest_module.SelectedDigest(
             entries=[
-                digest_module.DigestEntry(
+                digest_module.DigestCandidate(
+                    item_number=1,
                     title="Nouveau modèle open-weights",
                     summary="Un modèle open-weights efficace a été publié.",
-                    url="https://example.com/model",
-                    source="HackerNews",
                 )
             ]
         )
@@ -162,11 +163,13 @@ async def test_digest_dry_run_does_not_send_email(mocked_externals: list[dict[st
             {"recipient_email": "test@example.com", "dry_run": True},
             id="test-digest-dry-run",
             task_queue="test-task-queue",
+            execution_timeout=timedelta(seconds=30),
         )
-        result = await handle.result()
+        result = await asyncio.wait_for(handle.result(), timeout=35)
 
     assert len(result["entries"]) == 1
     assert result["entries"][0]["source"] == "HackerNews"
+    assert result["entries"][0]["url"] == "https://example.com/model"
     assert result["podcast_script"] == "Bonjour, voici le brief tech du jour."
     assert result["audio_size_bytes"] == len(FAKE_MP3)
     assert result["email_sent"] is False
@@ -190,8 +193,9 @@ async def test_digest_sends_email_with_audio(mocked_externals: list[dict[str, An
             {"recipient_email": "test@example.com", "dry_run": False},
             id="test-digest-send",
             task_queue="test-task-queue",
+            execution_timeout=timedelta(seconds=30),
         )
-        result = await handle.result()
+        result = await asyncio.wait_for(handle.result(), timeout=35)
 
     assert result["email_sent"] is True
     assert result["email_id"] == "msg_1"
