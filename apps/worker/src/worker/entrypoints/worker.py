@@ -40,7 +40,12 @@ async def main() -> None:
 
     loop = asyncio.get_running_loop()
     for stop_signal in (signal.SIGTERM, signal.SIGINT):
-        loop.add_signal_handler(stop_signal, _stop, stop_signal)
+        try:
+            loop.add_signal_handler(stop_signal, _stop, stop_signal)
+        except NotImplementedError:
+            # Windows event loops support no signal handlers: Ctrl+C cancels the served
+            # task through asyncio.run's own SIGINT handling, which triggers the teardown.
+            logger.info("signal handler not supported on this platform", signal=stop_signal.name)
     try:
         await workflows_client.run_worker(workflow_classes)
     except asyncio.CancelledError:
